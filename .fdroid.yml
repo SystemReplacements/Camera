@@ -1,0 +1,27 @@
+# Draft build recipe for F-Droid (copy to fdroiddata as metadata/org.sysreplace.camera.yml when submitting).
+Categories:
+  - Multimedia
+License: GPL-3.0-only
+AuthorName: systemreplacements
+WebSite: https://github.com/systemreplacements/Camera
+SourceCode: https://github.com/systemreplacements/Camera
+IssueTracker: https://github.com/systemreplacements/Camera/issues
+Changelog: https://github.com/systemreplacements/Camera/tree/main/fastlane/metadata/android/en-US/changelogs
+
+AutoName: Camera
+
+RepoType: git
+Repo: https://github.com/systemreplacements/Camera.git
+
+Builds:
+  - versionName: 1.0.0
+    versionCode: 1
+    commit: v1.0.0
+    subdir: app
+    gradle:
+      - fdroid
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 1.0.0
+CurrentVersionCode: 1

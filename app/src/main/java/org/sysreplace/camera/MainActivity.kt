@@ -1,0 +1,341 @@
+package org.sysreplace.camera
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.MediaActionSound
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Size
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.CameraController
+import androidx.camera.view.LifecycleCameraController
+import androidx.camera.view.PreviewView
+import androidx.camera.view.video.AudioConfig
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.FlashAuto
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Timer10
+import androidx.compose.material.icons.filled.Timer3
+import androidx.compose.material.icons.filled.TimerOff
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.sysreplace.common.PrefSwitch
+import org.sysreplace.common.Release
+import org.sysreplace.common.SRActivity
+import org.sysreplace.common.SRAppTheme
+import org.sysreplace.common.SRSettings
+import org.sysreplace.common.SettingsScreen
+import org.sysreplace.common.SettingsSection
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : SRActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Another app asked for one photo ("take a picture"): save it where it said and return.
+        val request = intent?.takeIf { it.action == MediaStore.ACTION_IMAGE_CAPTURE }
+        @Suppress("DEPRECATION")
+        val output = request?.getParcelableExtra<Uri>(MediaStore.EXTRA_OUTPUT)
+        setContent {
+            SRAppTheme {
+                CameraApp(forResult = request != null, output = output, startVideo = intent?.action == MediaStore.INTENT_ACTION_VIDEO_CAMERA) { uri ->
+                    setResult(Activity.RESULT_OK, Intent().apply { if (output == null && uri != null) data = uri }.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    finish()
+                }
+            }
+        }
+    }
+}
+
+/** Empty until the first public release; entries start from then on. */
+private val CHANGELOG = emptyList<Release>()
+
+private fun toast(ctx: Context, msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+
+private fun granted(ctx: Context, p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
+
+private fun newName(prefix: String) = prefix + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+private fun values(name: String, mime: String) = ContentValues().apply {
+    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+    if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera")
+}
+
+private enum class Timer(val seconds: Int) { Off(0), Three(3), Ten(10) }
+
+@SuppressLint("MissingPermission")
+@Composable
+private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, done: (Uri?) -> Unit) {
+    val ctx = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    var settings by rememberSaveable { mutableStateOf(false) }
+    var hasCamera by remember { mutableStateOf(granted(ctx, Manifest.permission.CAMERA)) }
+    val askPerms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        hasCamera = granted(ctx, Manifest.permission.CAMERA)
+    }
+    LaunchedEffect(Unit) {
+        val need = listOfNotNull(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE.takeIf { Build.VERSION.SDK_INT < 29 }).filter { !granted(ctx, it) }
+        if (need.isNotEmpty()) askPerms.launch(need.toTypedArray())
+    }
+
+    if (settings) {
+        SettingsScreen("Camera", CHANGELOG, onBack = { settings = false }) {
+            SettingsSection("Camera") {
+                PrefSwitch("cam_grid", false, "Grid lines", "Thirds, to help line up photos")
+                PrefSwitch("cam_sound", true, "Shutter sound")
+                PrefSwitch("cam_quality", true, "Best quality", "Off takes photos faster")
+                PrefSwitch("cam_mirror", true, "Mirror front camera photos", "Saves selfies the way the preview shows them")
+            }
+        }
+        return
+    }
+
+    if (!hasCamera) {
+        Column(Modifier.fillMaxSize().background(Color.Black).padding(32.dp), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("Camera needs permission to use the camera.", color = Color.White)
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = { askPerms.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)) }) { Text("Allow") }
+        }
+        return
+    }
+
+    var video by rememberSaveable { mutableStateOf(startVideo && !forResult) }
+    var front by rememberSaveable { mutableStateOf(false) }
+    var flash by rememberSaveable { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
+    var torch by remember { mutableStateOf(false) }
+    var timer by rememberSaveable { mutableStateOf(Timer.Off) }
+    var countdown by remember { mutableIntStateOf(0) }
+    var recording by remember { mutableStateOf<Recording?>(null) }
+    var recordedMs by remember { mutableLongStateOf(0L) }
+    var last by remember { mutableStateOf<Uri?>(null) }
+    var thumb by remember { mutableStateOf<Bitmap?>(null) }
+    var zoom by remember { mutableStateOf(1f) }
+    var busy by remember { mutableStateOf(false) }
+    val sound = remember { MediaActionSound() }
+    DisposableEffect(Unit) { onDispose { sound.release() } }
+
+    val controller = remember { LifecycleCameraController(ctx) }
+    LaunchedEffect(owner) { controller.bindToLifecycle(owner) }
+    LaunchedEffect(video) { controller.setEnabledUseCases(if (video) CameraController.VIDEO_CAPTURE else CameraController.IMAGE_CAPTURE) }
+    LaunchedEffect(front) { controller.cameraSelector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA }
+    LaunchedEffect(flash) { controller.imageCaptureFlashMode = flash }
+    LaunchedEffect(torch, video) { controller.enableTorch(torch && video) }
+    LaunchedEffect(Unit) {
+        controller.imageCaptureMode = if (SRSettings.bool("cam_quality", true)) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+        controller.zoomState.observe(owner) { zoom = it.zoomRatio }
+    }
+    LaunchedEffect(last) {
+        val uri = last ?: return@LaunchedEffect
+        thumb = withContext(Dispatchers.IO) {
+            if (Build.VERSION.SDK_INT >= 29) runCatching { ctx.contentResolver.loadThumbnail(uri, Size(160, 160), null) }.getOrNull() else null
+        }
+    }
+
+    fun takePhoto() {
+        if (busy) return
+        busy = true
+        val stream = output?.let { runCatching { ctx.contentResolver.openOutputStream(it) }.getOrNull() }
+        val meta = ImageCapture.Metadata().apply { isReversedHorizontal = front && SRSettings.bool("cam_mirror", true) }
+        val opts = (if (stream != null) ImageCapture.OutputFileOptions.Builder(stream)
+        else ImageCapture.OutputFileOptions.Builder(ctx.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values(newName("IMG_"), "image/jpeg")))
+            .setMetadata(meta).build()
+        if (SRSettings.bool("cam_sound", true)) sound.play(MediaActionSound.SHUTTER_CLICK)
+        controller.takePicture(opts, ContextCompat.getMainExecutor(ctx), object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(o: ImageCapture.OutputFileResults) {
+                busy = false; stream?.close()
+                if (forResult) done(o.savedUri) else last = o.savedUri
+            }
+            override fun onError(e: ImageCaptureException) {
+                busy = false; stream?.close()
+                toast(ctx, "Couldn't take the photo: ${e.message}")
+            }
+        })
+    }
+    fun toggleVideo() {
+        recording?.let { it.stop(); recording = null; return }
+        val opts = MediaStoreOutputOptions.Builder(ctx.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(values(newName("VID_"), "video/mp4")).build()
+        if (SRSettings.bool("cam_sound", true)) sound.play(MediaActionSound.START_VIDEO_RECORDING)
+        recordedMs = 0
+        recording = controller.startRecording(opts, AudioConfig.create(granted(ctx, Manifest.permission.RECORD_AUDIO)),
+            ContextCompat.getMainExecutor(ctx)) { e ->
+            when (e) {
+                is VideoRecordEvent.Status -> recordedMs = e.recordingStats.recordedDurationNanos / 1_000_000
+                is VideoRecordEvent.Finalize -> {
+                    recording = null
+                    if (SRSettings.bool("cam_sound", true)) sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
+                    if (e.hasError() && e.error != VideoRecordEvent.Finalize.ERROR_NONE) toast(ctx, "Video problem (error ${e.error})")
+                    last = e.outputResults.outputUri.takeIf { it != Uri.EMPTY } ?: last
+                }
+            }
+        }
+    }
+    fun shutter() {
+        if (video) return toggleVideo()
+        if (timer == Timer.Off) return takePhoto()
+        if (countdown > 0) return
+        scope.launch {
+            for (s in timer.seconds downTo 1) { countdown = s; delay(1000) }
+            countdown = 0
+            takePhoto()
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            factory = { PreviewView(it).apply { this.controller = controller; scaleType = PreviewView.ScaleType.FIT_CENTER } },
+            modifier = Modifier.fillMaxSize(),
+        )
+        if (SRSettings.bool("cam_grid", false)) Canvas(Modifier.fillMaxSize()) {
+            val c = Color.White.copy(alpha = 0.35f)
+            for (i in 1..2) {
+                drawLine(c, Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height), 2f)
+                drawLine(c, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3), 2f)
+            }
+        }
+        if (countdown > 0) Text("$countdown", Modifier.align(Alignment.Center), color = Color.White, fontSize = 96.sp, fontWeight = FontWeight.Bold)
+
+        // Top: flash, timer, settings
+        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            if (video) IconButton(onClick = { torch = !torch }) {
+                Icon(if (torch) Icons.Default.FlashOn else Icons.Default.FlashOff, if (torch) "Light on" else "Light off", tint = Color.White)
+            } else IconButton(onClick = {
+                flash = when (flash) { ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO; ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON; else -> ImageCapture.FLASH_MODE_OFF }
+            }) {
+                Icon(when (flash) { ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn; ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto; else -> Icons.Default.FlashOff },
+                    "Flash", tint = Color.White)
+            }
+            if (recording != null) Text(clock(recordedMs), Modifier.clip(RoundedCornerShape(6.dp)).background(Color(0xFFD32F2F)).padding(horizontal = 10.dp, vertical = 4.dp),
+                color = Color.White, fontWeight = FontWeight.Bold)
+            Row {
+                if (!video) IconButton(onClick = { timer = Timer.entries[(timer.ordinal + 1) % Timer.entries.size] }) {
+                    Icon(when (timer) { Timer.Off -> Icons.Default.TimerOff; Timer.Three -> Icons.Default.Timer3; Timer.Ten -> Icons.Default.Timer10 }, "Timer", tint = Color.White)
+                }
+                if (!forResult && recording == null) IconButton(onClick = { settings = true }) { Icon(Icons.Outlined.Settings, "Settings", tint = Color.White) }
+            }
+        }
+
+        // Bottom: zoom, mode, shutter row
+        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.35f)).navigationBarsPadding()
+            .padding(bottom = 16.dp, top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            TextButton(onClick = { controller.setZoomRatio(if (zoom < 1.9f) 2f else 1f) }) {
+                Text("%.1f×".format(zoom), color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            if (!forResult) Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                ModeLabel("Photo", !video, recording == null) { video = false }
+                ModeLabel("Video", video, recording == null) { video = true }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 32.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                // Last photo or video: tap to look at it
+                Box(Modifier.size(52.dp).clip(CircleShape).background(Color.DarkGray).clickable(enabled = last != null) {
+                    last?.let { uri ->
+                        val type = ctx.contentResolver.getType(uri) ?: "image/*"
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                            .onFailure { toast(ctx, "No app can show it") }
+                    }
+                }) { thumb?.let { Image(it.asImageBitmap(), "Last capture", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } }
+                // Shutter
+                Box(Modifier.size(76.dp).border(4.dp, Color.White, CircleShape).padding(8.dp).clip(CircleShape)
+                    .background(if (video) Color(0xFFD32F2F) else Color.White).clickable(enabled = !busy, onClick = ::shutter),
+                    contentAlignment = Alignment.Center) {
+                    if (recording != null) Box(Modifier.size(22.dp).clip(RoundedCornerShape(4.dp)).background(Color.White))
+                }
+                IconButton(onClick = { front = !front }, enabled = recording == null, modifier = Modifier.size(52.dp)) {
+                    Icon(Icons.Default.Cameraswitch, "Switch camera", tint = Color.White)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeLabel(text: String, on: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Text(text, Modifier.clip(RoundedCornerShape(16.dp)).clickable(enabled = enabled, onClick = onClick)
+        .background(if (on) Color.White.copy(alpha = 0.2f) else Color.Transparent).padding(horizontal = 14.dp, vertical = 6.dp),
+        color = if (on) Color(0xFFFFD54F) else Color.White, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+}
+
+private fun clock(ms: Long): String {
+    val s = ms / 1000
+    return "%d:%02d".format(s / 60, s % 60)
+}
+

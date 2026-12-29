@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- White symbol for the adaptive icon; the background is the app color (values/sr_color.xml). Camera: body and lens. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.72" android:scaleY="0.72" android:pivotX="54" android:pivotY="54">
+        <path android:fillColor="#FFFFFF" android:pathData="M44,30h20l5,7h11a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4h-52a4,4 0,0 1,-4 -4v-32a4,4 0,0 1,4 -4h11z" />
+        <path android:fillColor="@color/sr_seed" android:pathData="M54,43a13,13 0,1 0,0.01 0z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M54,49a7,7 0,1 0,0.01 0z" />
+    </group>
+</vector>
