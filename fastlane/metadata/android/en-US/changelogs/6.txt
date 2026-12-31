@@ -1,0 +1,8 @@
+1.0.3 · 31 Dec 2026
+• Opening Settings now turns the camera off, and coming back no longer shows a black viewfinder; photo/video mode and the chosen camera stay as they were
+• Apps that ask for a photo get a small preview back, as they expect
+• Safer photos for other apps: Camera only saves where the asking app is allowed to write; otherwise the photo goes to DCIM/Camera
+• Where the law requires a shutter sound it always plays, and the setting shows that
+• Smoother viewfinder while recording, zooming and taking photos
+• Opened from the lock screen, Settings and the last-photo button are hidden
+• Changing the app language no longer leaves a blank settings page
