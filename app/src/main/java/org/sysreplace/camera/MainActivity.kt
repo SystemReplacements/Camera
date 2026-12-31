@@ -62,6 +62,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -86,6 +88,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -245,6 +248,14 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
     var zoom by remember { mutableStateOf(1f) }
     var busy by remember { mutableStateOf(false) }
     val sound = remember { MediaActionSound() }
+    // The screen blinks dark when a photo is taken, so it's clear the photo was taken.
+    val blink = remember { Animatable(0f) }
+    // Where the user tapped to focus, and how that focusing went (CameraX's tap-to-focus state).
+    var touchedAt by remember { mutableStateOf<Offset?>(null) }
+    var focusAt by remember { mutableStateOf<Offset?>(null) }
+    var focusState by remember { mutableIntStateOf(CameraController.TAP_TO_FOCUS_NOT_STARTED) }
+    var focusEvents by remember { mutableIntStateOf(0) }
+    val ring = remember { Animatable(0f) }
     DisposableEffect(Unit) { onDispose { sound.release() } }
 
     val controller = remember { LifecycleCameraController(ctx) }
@@ -256,6 +267,18 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
     LaunchedEffect(Unit) {
         controller.imageCaptureMode = if (SRSettings.bool("cam_quality", true)) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
         controller.zoomState.observe(owner) { zoom = it.zoomRatio }
+        // Tap a spot to focus there (and set the brightness for it); pinch to zoom.
+        controller.isTapToFocusEnabled = true
+        controller.isPinchToZoomEnabled = true
+        controller.tapToFocusState.observe(owner) { focusState = it; focusEvents++ }
+    }
+    LaunchedEffect(focusEvents) {
+        when (focusState) {
+            CameraController.TAP_TO_FOCUS_STARTED -> { focusAt = touchedAt; ring.snapTo(1.25f); ring.animateTo(1f, tween(200)) }
+            CameraController.TAP_TO_FOCUS_FOCUSED, CameraController.TAP_TO_FOCUS_NOT_FOCUSED, CameraController.TAP_TO_FOCUS_FAILED -> {
+                delay(900); focusAt = null
+            }
+        }
     }
     LaunchedEffect(last) {
         val uri = last ?: return@LaunchedEffect
@@ -273,6 +296,7 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
         else ImageCapture.OutputFileOptions.Builder(ctx.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values(newName("IMG_"), "image/jpeg")))
             .setMetadata(meta).build()
         if (SRSettings.bool("cam_sound", true)) sound.play(MediaActionSound.SHUTTER_CLICK)
+        scope.launch { blink.snapTo(0.9f); delay(60); blink.animateTo(0f, tween(320)) }
         controller.takePicture(opts, ContextCompat.getMainExecutor(ctx), object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(o: ImageCapture.OutputFileResults) {
                 busy = false; stream?.close()
@@ -321,9 +345,32 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
-            factory = { PreviewView(it).apply { this.controller = controller; scaleType = PreviewView.ScaleType.FIT_CENTER } },
+            factory = {
+                PreviewView(it).apply {
+                    this.controller = controller; scaleType = PreviewView.ScaleType.FIT_CENTER
+                    // Remember where a tap lands for the focus ring; the PreviewView still handles the touch (focus, pinch).
+                    setOnTouchListener { _, e ->
+                        if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) touchedAt = Offset(e.x, e.y)
+                        false
+                    }
+                }
+            },
             modifier = Modifier.fillMaxSize(),
         )
+        val at = focusAt
+        if (at != null) Canvas(Modifier.fillMaxSize()) {
+            val color = when (focusState) {
+                CameraController.TAP_TO_FOCUS_FOCUSED -> Color(0xFFFFD54F)
+                CameraController.TAP_TO_FOCUS_STARTED -> Color.White
+                else -> Color.White.copy(alpha = 0.5f)
+            }
+            // A soft dark edge keeps the ring visible on a bright sky or a white wall.
+            val shade = Color.Black.copy(alpha = 0.35f)
+            drawCircle(shade, 36.dp.toPx() * ring.value, at, style = Stroke(4.dp.toPx()))
+            drawCircle(shade, 4.5.dp.toPx(), at)
+            drawCircle(color, 36.dp.toPx() * ring.value, at, style = Stroke(2.dp.toPx()))
+            drawCircle(color, 3.dp.toPx(), at)
+        }
         if (SRSettings.bool("cam_grid", false)) Canvas(Modifier.fillMaxSize()) {
             val c = Color.White.copy(alpha = 0.35f)
             for (i in 1..2) {
@@ -331,6 +378,7 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
                 drawLine(c, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3), 2f)
             }
         }
+        if (blink.value > 0f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = blink.value)))
         if (countdown > 0) Text("$countdown", Modifier.align(Alignment.Center), color = Color.White, fontSize = 96.sp, fontWeight = FontWeight.Bold)
 
         // Top: flash, timer, settings
