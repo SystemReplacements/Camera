@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Recording
 import androidx.camera.video.VideoRecordEvent
@@ -90,6 +91,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.sysreplace.common.ActionSetting
 import org.sysreplace.common.PrefSwitch
 import org.sysreplace.common.Release
 import org.sysreplace.common.SRActivity
@@ -104,13 +106,21 @@ import java.util.Locale
 class MainActivity : SRActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Another app asked for one photo ("take a picture"): save it where it said and return.
-        val request = intent?.takeIf { it.action == MediaStore.ACTION_IMAGE_CAPTURE }
+        val action = intent?.action
+        // Opened from the lock screen: works over it, without unlocking.
+        if (action == MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE || action == MediaStore.ACTION_IMAGE_CAPTURE_SECURE) {
+            if (Build.VERSION.SDK_INT >= 27) setShowWhenLocked(true)
+            else @Suppress("DEPRECATION") window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        }
+        // Another app asked for one photo or video: save it where it said and return.
+        val forVideo = action == MediaStore.ACTION_VIDEO_CAPTURE
+        val request = intent?.takeIf { action == MediaStore.ACTION_IMAGE_CAPTURE || action == MediaStore.ACTION_IMAGE_CAPTURE_SECURE || forVideo }
         @Suppress("DEPRECATION")
         val output = request?.getParcelableExtra<Uri>(MediaStore.EXTRA_OUTPUT)
         setContent {
             SRAppTheme {
-                CameraApp(forResult = request != null, output = output, startVideo = intent?.action == MediaStore.INTENT_ACTION_VIDEO_CAMERA) { uri ->
+                CameraApp(forResult = request != null, output = output,
+                    startVideo = forVideo || action == MediaStore.INTENT_ACTION_VIDEO_CAMERA) { uri ->
                     setResult(Activity.RESULT_OK, Intent().apply { if (output == null && uri != null) data = uri }.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                     finish()
                 }
@@ -155,7 +165,32 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
 
     if (settings) {
         SettingsScreen("Camera", CHANGELOG, onBack = { settings = false }) {
-            SettingsSection("Camera") {
+            SettingsSection("Default camera", "For the camera button, lock screen and other apps") {
+                // Android has no camera setting: the default is the app picked with "Always" when asked.
+                var resumes by remember { mutableIntStateOf(0) }
+                DisposableEffect(owner) {
+                    val obs = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) resumes++ }
+                    owner.lifecycle.addObserver(obs); onDispose { owner.lifecycle.removeObserver(obs) }
+                }
+                val current = remember(resumes) {
+                    ctx.packageManager.resolveActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+                }
+                val otherLabel = current?.takeIf { it != ctx.packageName && it != "android" }?.let { p ->
+                    runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(p, 0)).toString() }.getOrDefault(p)
+                }
+                ActionSetting("Use Camera by default", when {
+                    current == ctx.packageName -> "Camera is the default camera"
+                    otherLabel != null -> "$otherLabel is the default now. Tap, then Open by default → Clear defaults, and come back"
+                    else -> "Tap, then choose Camera and Always"
+                }, enabled = current != ctx.packageName) {
+                    if (otherLabel != null) runCatching {
+                        ctx.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$current")))
+                    } else runCatching {
+                        ctx.startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+            }
+            SettingsSection("Camera", "Grid, shutter sound, quality") {
                 PrefSwitch("cam_grid", false, "Grid lines", "Thirds, to help line up photos")
                 PrefSwitch("cam_sound", true, "Shutter sound")
                 PrefSwitch("cam_quality", true, "Best quality", "Off takes photos faster")
@@ -175,7 +210,7 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
         return
     }
 
-    var video by rememberSaveable { mutableStateOf(startVideo && !forResult) }
+    var video by rememberSaveable { mutableStateOf(startVideo) }
     var front by rememberSaveable { mutableStateOf(false) }
     var flash by rememberSaveable { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
     var torch by remember { mutableStateOf(false) }
@@ -229,12 +264,12 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
     }
     fun toggleVideo() {
         recording?.let { it.stop(); recording = null; return }
-        val opts = MediaStoreOutputOptions.Builder(ctx.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-            .setContentValues(values(newName("VID_"), "video/mp4")).build()
+        // For another app with a place to save to: write there; otherwise into DCIM/Camera.
+        val pfd = if (forResult) output?.let { runCatching { ctx.contentResolver.openFileDescriptor(it, "w") }.getOrNull() } else null
+        val audio = AudioConfig.create(granted(ctx, Manifest.permission.RECORD_AUDIO))
         if (SRSettings.bool("cam_sound", true)) sound.play(MediaActionSound.START_VIDEO_RECORDING)
         recordedMs = 0
-        recording = controller.startRecording(opts, AudioConfig.create(granted(ctx, Manifest.permission.RECORD_AUDIO)),
-            ContextCompat.getMainExecutor(ctx)) { e ->
+        val onEvent = androidx.core.util.Consumer<VideoRecordEvent> { e ->
             when (e) {
                 is VideoRecordEvent.Status -> recordedMs = e.recordingStats.recordedDurationNanos / 1_000_000
                 is VideoRecordEvent.Finalize -> {
@@ -242,9 +277,14 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
                     if (SRSettings.bool("cam_sound", true)) sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
                     if (e.hasError() && e.error != VideoRecordEvent.Finalize.ERROR_NONE) toast(ctx, "Video problem (error ${e.error})")
                     last = e.outputResults.outputUri.takeIf { it != Uri.EMPTY } ?: last
+                    if (pfd != null) runCatching { pfd.close() }
+                    if (forResult && !e.hasError()) done(if (pfd != null) null else last)
                 }
             }
         }
+        recording = if (pfd != null) controller.startRecording(FileDescriptorOutputOptions.Builder(pfd).build(), audio, ContextCompat.getMainExecutor(ctx), onEvent)
+        else controller.startRecording(MediaStoreOutputOptions.Builder(ctx.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(values(newName("VID_"), "video/mp4")).build(), audio, ContextCompat.getMainExecutor(ctx), onEvent)
     }
     fun shutter() {
         if (video) return toggleVideo()
