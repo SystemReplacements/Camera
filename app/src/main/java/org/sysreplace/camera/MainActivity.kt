@@ -165,30 +165,43 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
 
     if (settings) {
         SettingsScreen("Camera", CHANGELOG, onBack = { settings = false }) {
-            SettingsSection("Default camera", "For the camera button, lock screen and other apps") {
+            SettingsSection("Default camera", "Camera shortcuts, Quick Settings tile") {
                 // Android has no camera setting: the default is the app picked with "Always" when asked.
                 var resumes by remember { mutableIntStateOf(0) }
                 DisposableEffect(owner) {
                     val obs = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) resumes++ }
                     owner.lifecycle.addObserver(obs); onDispose { owner.lifecycle.removeObserver(obs) }
                 }
+                val pm = ctx.packageManager
                 val current = remember(resumes) {
-                    ctx.packageManager.resolveActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+                    pm.resolveActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
                 }
-                val otherLabel = current?.takeIf { it != ctx.packageName && it != "android" }?.let { p ->
-                    runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(p, 0)).toString() }.getOrDefault(p)
+                val other = current?.takeIf { it != ctx.packageName && it != "android" }
+                val otherLabel = other?.let { p -> runCatching { pm.getApplicationLabel(pm.getApplicationInfo(p, 0)).toString() }.getOrDefault(p) }
+                // A built-in camera that wins without ever asking has no "Always" choice to clear.
+                val locked = remember(resumes, other) {
+                    other != null && pm.queryIntentActivities(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), PackageManager.MATCH_DEFAULT_ONLY)
+                        .firstOrNull { it.activityInfo.packageName == other }?.let { it.priority > 0 } == true
                 }
-                ActionSetting("Use Camera by default", when {
-                    current == ctx.packageName -> "Camera is the default camera"
-                    otherLabel != null -> "$otherLabel is the default now. Tap, then Open by default → Clear defaults, and come back"
+                ActionSetting("Open Camera from camera shortcuts", when {
+                    current == ctx.packageName -> "Camera opens when an app or launcher asks for the camera"
+                    locked -> "$otherLabel always opens: the phone maker doesn't let other cameras replace it"
+                    otherLabel != null -> "$otherLabel opens now. Tap, then Open by default → Clear defaults, and come back"
                     else -> "Tap, then choose Camera and Always"
-                }, enabled = current != ctx.packageName) {
+                }, enabled = current != ctx.packageName && !locked) {
                     if (otherLabel != null) runCatching {
                         ctx.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$current")))
                     } else runCatching {
                         ctx.startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
                 }
+                if (Build.VERSION.SDK_INT >= 33) ActionSetting("Add the Camera tile", "Opens Camera from Quick Settings, also on the lock screen") {
+                    val sbm = ctx.getSystemService(android.app.StatusBarManager::class.java)
+                    sbm.requestAddTileService(android.content.ComponentName(ctx, CameraTile::class.java), "Camera",
+                        android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_launcher_monochrome), ctx.mainExecutor) { }
+                } else ActionSetting("Camera tile", "Edit Quick Settings and drag the Camera tile in. It works on the lock screen too", enabled = false) {}
+                ActionSetting("Photos for other apps", "Since Android 11 only the phone's built-in camera can take a photo for another app, " +
+                    "and the lock screen and power button shortcuts are set by the phone maker", enabled = false) {}
             }
             SettingsSection("Camera", "Grid, shutter sound, quality") {
                 PrefSwitch("cam_grid", false, "Grid lines", "Thirds, to help line up photos")
@@ -211,7 +224,16 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
     }
 
     var video by rememberSaveable { mutableStateOf(startVideo) }
-    var front by rememberSaveable { mutableStateOf(false) }
+    // Which lenses exist: switching to one the phone doesn't have crashes the camera library.
+    val lenses = remember {
+        runCatching {
+            val cm = ctx.getSystemService(android.hardware.camera2.CameraManager::class.java)
+            cm.cameraIdList.mapNotNull { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) }.toSet()
+        }.getOrDefault(emptySet())
+    }
+    val hasBack = android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK in lenses || lenses.isEmpty()
+    val hasFront = android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT in lenses
+    var front by rememberSaveable { mutableStateOf(!hasBack && hasFront) }
     var flash by rememberSaveable { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
     var torch by remember { mutableStateOf(false) }
     var timer by rememberSaveable { mutableStateOf(Timer.Off) }
@@ -359,9 +381,9 @@ private fun CameraApp(forResult: Boolean, output: Uri?, startVideo: Boolean, don
                     contentAlignment = Alignment.Center) {
                     if (recording != null) Box(Modifier.size(22.dp).clip(RoundedCornerShape(4.dp)).background(Color.White))
                 }
-                IconButton(onClick = { front = !front }, enabled = recording == null, modifier = Modifier.size(52.dp)) {
+                if (hasBack && hasFront) IconButton(onClick = { front = !front }, enabled = recording == null, modifier = Modifier.size(52.dp)) {
                     Icon(Icons.Default.Cameraswitch, "Switch camera", tint = Color.White)
-                }
+                } else Spacer(Modifier.size(52.dp))
             }
         }
     }
